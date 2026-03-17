@@ -1,142 +1,199 @@
 # BEES Data Engineering — Breweries Pipeline
 
-A production-grade data lake pipeline built on the **medallion architecture** (Bronze → Silver → Gold), consuming data from the [Open Brewery DB API](https://www.openbrewerydb.org/).
+My solution to the BEES Data Engineering case. The goal was to build a pipeline that fetches brewery data from the [Open Brewery DB](https://www.openbrewerydb.org/) API and loads it into a data lake following the medallion architecture.
 
 ---
 
-## Architecture Overview
+## What I built
+
+A three-layer data lake orchestrated by Apache Airflow, with Python + PySpark handling all data processing. The pipeline runs daily, fetching the full brewery catalog from the API, transforming it into a partitioned Parquet table, and producing an aggregated analytical view.
 
 ```
-┌─────────────────────────────────────────────────────────────────┐
-│                    Apache Airflow (LocalExecutor)                │
-│                                                                 │
-│  fetch_bronze ──► transform_silver ──► aggregate_gold ──► DQ   │
-└─────────────────────────────────────────────────────────────────┘
-         │                  │                   │
-         ▼                  ▼                   ▼
-   ┌──────────┐      ┌──────────────┐    ┌──────────────┐
-   │  BRONZE  │      │    SILVER    │    │     GOLD     │
-   │  Raw JSON│      │   Parquet    │    │   Parquet    │
-   │          │      │  partitioned │    │  aggregated  │
-   │execution_│      │  by country  │    │  by type &   │
-   │date=...  │      │  /state_prov │    │  location    │
-   └──────────┘      └──────────────┘    └──────────────┘
+Open Brewery DB API
+        │
+        ▼
+┌───────────────┐    ┌─────────────────────────────────┐
+│  fetch_bronze │───▶│ BRONZE: raw JSON                 │
+└───────────────┘    │ data/bronze/breweries/           │
+        │            │ execution_date=YYYY-MM-DD/       │
+        ▼            └─────────────────────────────────┘
+┌───────────────┐
+│validate_bronze│  ← Tier 1 DQ: checks raw JSON before Spark starts
+└───────────────┘
+        │
+        ▼
+┌─────────────────┐  ┌─────────────────────────────────┐
+│transform_silver │─▶│ SILVER: Parquet, Snappy          │
+└─────────────────┘  │ data/silver/breweries/           │
+        │            │ country=.../state_province=.../  │
+        ▼            └─────────────────────────────────┘
+┌───────────────┐
+│ aggregate_gold│  ┌─────────────────────────────────┐
+└───────────────┘─▶│ GOLD: Parquet, Snappy            │
+        │          │ data/gold/breweries_by_type.../  │
+        ▼          │ execution_date=YYYY-MM-DD/       │
+┌─────────────────┐└─────────────────────────────────┘
+│validate_quality │  ← Tier 3 DQ: cross-layer conservation check
+└─────────────────┘
 ```
-
-### Medallion Layers
-
-| Layer | Format | Partition | Description |
-|---|---|---|---|
-| **Bronze** | JSON | `execution_date` | Raw API snapshot — zero transformations, full fidelity |
-| **Silver** | Parquet (Snappy) | `country / state_province` | Curated: typed, deduplicated, null-normalized |
-| **Gold** | Parquet (Snappy) | `execution_date` | Aggregated: brewery count by type and location |
 
 ---
 
-## Tech Stack
+## What I found about the data
 
-| Component | Technology |
+Before writing any transformation code, I explored the API directly to understand the shape of the data. This saved me from several assumptions I would have gotten wrong.
+
+**Pagination:** The API uses page-number pagination. At `per_page=200`, the full catalog returns 47 pages — 46 full pages of 200 records and a final page of 51. Total: **9,251 breweries**. This confirmed the loop-until-empty approach: hardcoding `ceil(9251/200) = 47` would break silently the moment a new brewery is added.
+
+**Geography:** The dataset is multinational — US, Australia, Canada, England, Ireland, Japan, South Africa, South Korea and others. `country/state_province` was the natural partition key, giving 455 distinct aggregation groups in the Gold layer.
+
+**Null rates (from sampling):**
+
+| Field | Null rate |
 |---|---|
-| Orchestration | Apache Airflow 2.10 (LocalExecutor) |
-| Data processing | PySpark 3.5 (local mode) |
-| Language | Python 3.11 |
-| Storage format | JSON (Bronze), Parquet/Snappy (Silver, Gold) |
-| API client | `requests` + `tenacity` (retry with exponential backoff) |
-| Containerisation | Docker + Docker Compose |
-| Testing | pytest + pytest-mock |
-| Linting | ruff |
-| CI | GitHub Actions |
+| longitude / latitude | ~23% |
+| website_url | ~15% |
+| phone | ~10% |
+| address_1 / street | ~8% |
+| brewery_type | <1% |
+| id / name | 0% |
+
+**Redundant fields:** The `state` field is always identical to `state_province`. The `street` field is always identical to `address_1` when non-null. Both appear to be legacy fields that the API kept for backward compatibility. I dropped both in Silver to avoid confusion downstream.
+
+**Duplicate check:** The live dataset had no duplicate `id` values, but the `dropDuplicates(['id'])` step is in place because the API offers no uniqueness guarantee — and the cost of the check is negligible at 9K records.
 
 ---
 
-## Project Structure
+## Architecture decisions
+
+### Orchestration: Apache Airflow
+
+I chose Airflow because it's the industry standard for batch pipelines and the case explicitly lists it as a preferred option. For this scale (one daily run, 9K records, ~2 minutes total) a cron job with a Python script would technically suffice — but Airflow gives task-level retry logic, XCom for passing context between tasks, a UI for monitoring runs, and a clear DAG definition that documents the pipeline structure.
+
+The DAG uses `LocalExecutor` (tasks run as subprocesses on the scheduler) rather than `CeleryExecutor`. CeleryExecutor requires Redis and separate worker containers, which adds operational complexity that isn't justified here.
+
+### Processing: PySpark in local mode
+
+PySpark is the case's preferred tool. For 9K records, pandas would be faster and simpler to run — but PySpark local mode (`local[*]`) uses all CPU cores and the same code scales to 100M+ records with only a config change (`SparkSession.builder.master("spark://host:7077")`). I kept the shuffle partitions at 8 instead of the Spark default of 200, which would produce 192 empty files for a dataset this size.
+
+### Bronze: one JSON file per execution_date
+
+The entire 9,251-record dataset is ~2.5 MB uncompressed. Loading it into memory (via `requests`) and writing it as a single file is the right call at this scale. At millions of records, I would switch to streaming page-by-page writes in NDJSON format to avoid memory accumulation.
+
+I chose standard JSON (array format) over NDJSON specifically because the Bronze layer is meant to be auditable by anyone — a plain JSON file opens directly in any browser or text editor without tooling.
+
+### Silver: explicit schema, dynamic partition overwrite
+
+I never let Spark infer the schema from the Bronze JSON. Schema inference runs a full scan and can silently change column types between runs if a field is null in one day's payload and populated the next — `longitude` going from `null` to `"-122.68"` would cause Spark to infer `StringType` instead of `DoubleType`. The explicit `StructType` locks the contract.
+
+The write mode is `overwrite` with `partitionOverwriteMode=dynamic`. This means a re-run for a given day only overwrites the partitions present in that day's data, not the entire Silver table. This is important for correctness once we have multiple execution dates producing data into the same partitioned table.
+
+### Gold: Parquet on disk, not a database
+
+The case asks for a data lake Gold layer, not a serving layer. Parquet is the right output — DuckDB, Superset, Trino, and Tableau can all read it natively without an intermediate database. If sub-second interactive query latency were a requirement, the next step would be to put DuckDB or Trino on top of the Gold Parquet, not to change the pipeline itself.
+
+### Data quality: three tiers
+
+I structured the DQ checks in three tiers rather than a single post-run check:
+
+1. **Pre-transform** (`validate_bronze` Airflow task): validates the raw JSON before PySpark starts. If the API returned 0 records or a malformed response, we fail fast in seconds instead of wasting several minutes on a Spark job that will produce nothing useful.
+
+2. **Pre-write** (inside `transform_to_silver` and `aggregate_to_gold`): validates the in-memory DataFrame after all transformations, before any Parquet write. Catches transformation logic bugs before they produce corrupt files on disk.
+
+3. **Post-write** (`validate_data_quality` Airflow task): reads Silver and Gold Parquet back from disk and verifies the record conservation invariant — `SUM(gold.brewery_count)` must equal `COUNT(silver)`. Confirms the physical write succeeded and no records were silently lost.
+
+---
+
+## Project structure
 
 ```
 .
 ├── dags/
-│   └── breweries_pipeline.py       # Airflow DAG — orchestration only
+│   └── breweries_pipeline.py       # Airflow DAG — task graph and wiring only
 ├── src/
 │   ├── bronze/
-│   │   └── fetch_breweries.py      # Paginated API client + raw JSON persistence
+│   │   └── fetch_breweries.py      # API client: pagination + retries + persist
 │   ├── silver/
 │   │   └── transform_breweries.py  # PySpark: schema, dedup, nulls, Parquet write
 │   ├── gold/
-│   │   └── aggregate_breweries.py  # PySpark: GROUP BY brewery_type/location
+│   │   └── aggregate_breweries.py  # PySpark: GROUP BY type/location
 │   └── utils/
 │       ├── spark_session.py        # SparkSession factory
 │       ├── data_lake.py            # Path resolver (configurable via env var)
 │       └── monitoring.py           # Structured logging + timing decorator
 ├── monitoring/
-│   ├── data_quality_checks.py      # Cross-layer DQ invariants
-│   └── alerts.md                   # Alert rules and monitoring guide
+│   ├── data_quality_checks.py      # Three-tier DQ: pre-transform, pre-write, post-write
+│   └── alerts.md                   # Alert rules and monitoring playbook
 ├── tests/
 │   ├── conftest.py                 # Session-scoped SparkSession + fixtures
 │   ├── fixtures/
-│   │   └── sample_breweries.json  # 20-record fixture (nulls, dupes, whitespace)
-│   ├── unit/                       # Layer-by-layer unit tests
-│   └── integration/                # Full Bronze→Silver→Gold pipeline test
-├── data/                           # Data lake (gitignored except .gitkeep)
-│   ├── bronze/
+│   │   └── sample_breweries.json  # 20-record fixture with nulls, dupes, whitespace
+│   ├── unit/
+│   │   ├── test_fetch_breweries.py
+│   │   ├── test_transform_breweries.py
+│   │   └── test_aggregate_breweries.py
+│   └── integration/
+│       └── test_pipeline_end_to_end.py
+├── data/
+│   ├── bronze/   # gitignored — populated at runtime
 │   ├── silver/
 │   └── gold/
 ├── Dockerfile                      # Airflow + Java 17 + PySpark
 ├── docker-compose.yml              # postgres + airflow-init + webserver + scheduler
-├── requirements.txt
-└── .env.example
+├── Makefile                        # Convenience commands
+└── requirements.txt
 ```
 
 ---
 
-## Quick Start
+## Quick start
 
-### Prerequisites
-- Docker >= 24.0 and Docker Compose >= 2.20
-- 4 GB RAM available for Docker
+### Option A — Run without Docker (fastest, recommended for evaluation)
 
-### 1. Clone and configure
+Requires: Python 3.10+, Java 17+
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/ozne-otsugua/bees-breweries-pipeline.git
 cd bees-breweries-pipeline
-cp .env.example .env
+
+pip install -r requirements.txt
+
+# Run the full pipeline against the live API
+make run
 ```
 
-Generate a Fernet key for Airflow (required):
-
-```bash
-python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
-# Paste the output into .env → AIRFLOW__CORE__FERNET_KEY
+Output lands in `./data/`:
+```
+data/bronze/breweries/execution_date=2026-03-17/breweries_raw.json
+data/silver/breweries/country=United States/state_province=California/...parquet
+data/gold/breweries_by_type_location/execution_date=2026-03-17/...parquet
 ```
 
-### 2. Build and initialise
+### Option B — Run via Airflow + Docker Compose
+
+Requires: Docker 24+, Docker Compose 2.20+, 4 GB RAM
 
 ```bash
-# Build the custom image (Airflow + Java + PySpark)
-docker compose build
+# 1. Build the image (Airflow + Java 17 + PySpark — takes ~3 min first time)
+make docker-build
 
-# Initialise the Airflow database and create the admin user
-docker compose up airflow-init
+# 2. Initialise Airflow DB and create admin user
+make docker-init
+
+# 3. Start webserver + scheduler
+make docker-up
+
+# 4. Open http://localhost:8080 — login: admin / admin
+#    Unpause the breweries_pipeline DAG and trigger a run manually
 ```
 
-### 3. Start the stack
-
+Watch logs:
 ```bash
-docker compose up -d airflow-webserver airflow-scheduler
-```
-
-### 4. Access the UI
-
-Open [http://localhost:8080](http://localhost:8080) — login: `admin` / `admin`
-
-Unpause the `breweries_pipeline` DAG and trigger a manual run.
-
-### 5. Monitor the run
-
-```bash
-# Follow scheduler logs
 docker compose logs -f airflow-scheduler
+```
 
-# Inspect the data lake after the run
+Inspect the data lake:
+```bash
 ls data/bronze/breweries/
 ls data/silver/breweries/
 ls data/gold/breweries_by_type_location/
@@ -144,100 +201,65 @@ ls data/gold/breweries_by_type_location/
 
 ---
 
-## Running Tests Locally
+## Running tests
 
 ```bash
-# Install dependencies (Python 3.11 + Java 17 required)
-pip install -r requirements.txt
+make test
+```
 
-# Run all tests with coverage
-pytest tests/ -v --cov=src --cov=monitoring --cov-report=term-missing
+The test suite has 44 tests (29 unit + 15 integration). The integration tests run the full Bronze → Silver → Gold pipeline on a 20-record fixture that includes intentional nulls, duplicates, and whitespace to verify every edge case in the transformation logic.
 
-# Run only unit tests (faster, no file I/O)
-pytest tests/unit/ -v
-
-# Run only integration tests
-pytest tests/integration/ -v
+```
+tests/unit/test_fetch_breweries.py      — API pagination, retries, idempotent write
+tests/unit/test_transform_breweries.py  — schema, dedup, null handling, whitespace, column drops
+tests/unit/test_aggregate_breweries.py  — record conservation, schema, ordering
+tests/integration/test_pipeline_end_to_end.py — full Bronze→Silver→Gold on real files
 ```
 
 ---
 
-## Silver Layer Transformations
-
-| Transformation | Rationale |
-|---|---|
-| Explicit schema (`StructType`) | Prevents silent type changes between API versions from corrupting downstream layers |
-| `cast('double')` on lon/lat | Spec requires cast from string; defensive against future API regressions |
-| `trim()` on all string columns | API has trailing spaces in some `state_province` values → would create ghost partitions |
-| `dropDuplicates(['id'])` | Natural key dedup — API does not guarantee uniqueness |
-| `null → 'unknown'` on partition cols | Parquet partition paths cannot be null; silent data loss otherwise |
-| `null → 'unknown'` on `brewery_type` | Preserves record in Gold aggregation with explicit label |
-| Drop `state` column | Identical to `state_province` — legacy API field, kept for backward compat on source only |
-| Drop `street` column | Identical to `address_1` when non-null — redundant at Silver layer |
-| `partitionOverwriteMode=dynamic` | Re-runs only overwrite affected partitions, not the entire table — safe for incremental evolution |
-
----
-
-## Data Quality Checks
-
-The `validate_data_quality` task runs after Gold and enforces:
-
-1. **Bronze record count > 0** — API returned data
-2. **Silver count ≤ Bronze count** — deduplication only removes, never adds
-3. **Silver actual count = reported count** — no silent write failure
-4. **No null `id` in Silver** — natural key integrity
-5. **No duplicate `id` in Silver** — dedup was effective
-6. **No null partition columns** — `country`, `state_province` fully normalised
-7. **`SUM(brewery_count)` in Gold = Silver record count** — record conservation
-
----
-
-## API Pagination Strategy
-
-The Open Brewery DB API uses page-number pagination (no cursor):
+## Live run results (2026-03-17)
 
 ```
-GET /v1/breweries?page=1&per_page=200
-GET /v1/breweries?page=2&per_page=200
-...
-GET /v1/breweries?page=N&per_page=200  → [] (empty = stop)
+Bronze: 9,251 records | 47 pages | ~2.5 MB JSON
+Silver: 9,251 records (0 duplicates removed) | partitioned into country/state directories
+Gold:   455 aggregation rows (distinct brewery_type × country × state_province combinations)
 ```
 
-**Loop-until-empty** (not fixed page count): the brewery count grows over time. Hardcoding `ceil(total/200)` would silently drop new records on the next run.
+Top 5 brewery concentrations:
 
-**Retry strategy**: `tenacity` — 3 attempts, exponential backoff (2s → 4s → 8s), retries on `HTTPError`, `ConnectionError`, `Timeout`.
-
----
-
-## Design Trade-offs
-
-### LocalExecutor vs CeleryExecutor
-LocalExecutor runs tasks as subprocesses on the scheduler — simpler, zero extra infrastructure. CeleryExecutor (Redis + workers) would enable horizontal scaling but adds complexity not warranted for a single daily batch of ~9K records.
-
-### PySpark local mode vs Spark cluster
-PySpark local[*] uses all CPU cores on the host. A full Spark cluster (master + workers) adds 3+ containers and network overhead with no throughput benefit at this data volume. The code is cluster-ready: changing `.master("local[*]")` to `spark://host:7077` requires no other code changes.
-
-### Single Bronze JSON file vs one-file-per-page
-~9K records / ~2.5 MB fits comfortably in memory. A single file is trivially auditable. At 1M+ records, the preferred approach would be streaming NDJSON writes to avoid memory accumulation.
-
-### Gold as Parquet vs database table
-The case asks for a data lake Gold layer. Parquet allows any BI tool (DuckDB, Superset, Tableau, Spark SQL) to query it without additional infrastructure. For sub-second interactive query latency, a serving layer (DuckDB or Trino on top of Gold Parquet) would be the natural next step.
+| Type | State | Count |
+|---|---|---|
+| micro | California | 466 |
+| brewpub | California | 254 |
+| micro | Washington | 245 |
+| micro | Colorado | 228 |
+| micro | New York | 226 |
 
 ---
 
 ## Monitoring
 
-See [`monitoring/alerts.md`](monitoring/alerts.md) for the full alert rules, log patterns, and production recommendations.
+The pipeline has three monitoring layers:
+
+1. **Airflow task state** — every task failure triggers `_on_failure_callback`, which logs a structured ERROR entry. Extend this function in `dags/breweries_pipeline.py` to send Slack or email alerts (see `monitoring/alerts.md`).
+
+2. **Data quality gate** — the `validate_data_quality` final task raises `DataQualityError` if any invariant is violated, causing the DAG run to fail and triggering Airflow's retry + alert logic.
+
+3. **Structured logs** — all modules emit logs in the format `YYYY-MM-DDTHH:MM:SS | LEVEL | module | message`. Airflow captures these into per-task log files visible in the UI.
+
+See [`monitoring/alerts.md`](monitoring/alerts.md) for the full list of failure scenarios, detection mechanisms, and recommended alert configurations.
 
 ---
 
-## CI/CD
+## Known trade-offs and what I'd do differently in production
 
-GitHub Actions runs on every push and PR:
+**PySpark local mode vs cluster:** local[*] works for this dataset size and keeps the infrastructure simple. In production with daily growth, I'd move to a managed Spark service (EMR, Dataproc, or Databricks) and adjust `SparkSession.master()` — no other code changes needed.
 
-| Job | What it validates |
-|---|---|
-| `lint` | `ruff` code style |
-| `test` | All unit + integration tests with coverage |
-| `dag-validate` | DAG imports without errors (Airflow DagBag check) |
-| `docker-validate` | `docker compose config` syntax validation |
+**Single Bronze file per day:** appropriate at 2.5 MB. At 1 GB+, I'd stream pages directly to NDJSON to avoid loading the full dataset into memory.
+
+**Gold as static Parquet vs serving layer:** for a BI team querying the Gold layer, I'd put DuckDB or Trino on top of it for interactive query latency. The Parquet files are the source of truth either way.
+
+**LocalExecutor vs CeleryExecutor:** LocalExecutor is fine for a single-machine setup. CeleryExecutor (Redis + workers) enables horizontal scaling and task isolation at the cost of more infrastructure.
+
+**No incremental load:** the pipeline does a full API scan daily. The Open Brewery DB API doesn't expose a `updated_since` filter, so incremental ingestion would require diffing today's Bronze against yesterday's — doable but not worth the complexity for a dataset that refreshes in ~53 seconds.

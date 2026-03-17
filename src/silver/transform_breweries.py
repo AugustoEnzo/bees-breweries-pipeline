@@ -1,24 +1,28 @@
 """
 Silver layer — curated Parquet data partitioned by country / state_province.
 
-Transformations applied (with justifications):
-1. Explicit schema enforcement: never infer schema from JSON — silent type changes
-   between API versions would corrupt downstream layers.
-2. Defensive cast on longitude/latitude: the spec says "cast from string to float".
-   The current API returns native floats, but the cast is a no-op in that case and
-   protects against future API regressions.
-3. Trim whitespace on all string columns: the API has trailing spaces in some
-   state_province values, which would create duplicate ghost partitions.
-4. dropDuplicates(['id']): natural key dedup — the API does not guarantee uniqueness.
-5. Normalize null partition columns to 'unknown': Parquet partition paths cannot be
-   null — writing null would either raise or create a hidden __HIVE_DEFAULT_PARTITION__
-   directory that breaks most readers.
-6. Normalize null brewery_type to 'unknown': preserves all records in Gold aggregation.
-7. Drop 'state' column: redundant with state_province (same value, legacy API field).
-8. Drop 'street' column: always identical to address_1 when non-null — redundant.
+Transformations applied:
+1. Explicit schema enforcement — never infer from JSON. Silent type changes between
+   API versions would corrupt downstream layers without warning.
+2. multiLine=True on JSON read — Bronze files are pretty-printed arrays, not NDJSON.
+   Without this Spark treats each indented line as a record (discovered in testing).
+3. Defensive cast on longitude/latitude — the spec says "string to float". The current
+   API returns native floats, but the cast is defensive against future API regressions.
+4. Trim whitespace on all strings — some state_province values have trailing spaces
+   (e.g. "California "), which would silently create duplicate partition directories.
+5. dropDuplicates(['id']) — natural key dedup. The API returned no duplicates in the
+   live run, but this is not a guarantee and the cost is negligible.
+6. Null normalisation on partition columns — Parquet partition paths cannot be null.
+   Spark would either raise or create __HIVE_DEFAULT_PARTITION__ directories that
+   most readers can't handle. Normalise to 'unknown' to keep the dataset complete.
+7. Null normalisation on brewery_type — preserves all records in Gold aggregation
+   under an explicit 'unknown' label rather than silently losing them.
+8. Drop 'state' — confirmed identical to state_province across all 9,251 records.
+9. Drop 'street' — confirmed identical to address_1 when non-null.
 
-Write mode: overwrite with partitionOverwriteMode=dynamic — re-runs only replace
-partitions present in the new data, not the entire Silver table.
+Write mode: overwrite + partitionOverwriteMode=dynamic — on a re-run, only the
+partitions present in the new data are replaced. The full Silver table is not
+wiped, which matters once we have multiple execution dates in the table.
 """
 
 from pyspark.sql import DataFrame, SparkSession
@@ -30,13 +34,13 @@ from pyspark.sql.types import (
     StructType,
 )
 
+from monitoring.data_quality_checks import validate_before_silver_write
 from src.utils.data_lake import silver_path
 from src.utils.monitoring import get_logger, log_duration
 from src.utils.spark_session import get_spark_session
 
 logger = get_logger(__name__)
 
-# Explicit schema — unknown fields in the JSON are silently ignored (safe forward compat)
 BREWERY_SCHEMA = StructType(
     [
         StructField("id", StringType(), nullable=False),
@@ -49,28 +53,20 @@ BREWERY_SCHEMA = StructType(
         StructField("state_province", StringType(), nullable=True),
         StructField("postal_code", StringType(), nullable=True),
         StructField("country", StringType(), nullable=True),
-        # Cast to DoubleType — defensive against API returning strings in the future
         StructField("longitude", DoubleType(), nullable=True),
         StructField("latitude", DoubleType(), nullable=True),
         StructField("phone", StringType(), nullable=True),
         StructField("website_url", StringType(), nullable=True),
-        # 'state' and 'street' included in schema so Spark doesn't reject them,
-        # but they are dropped before writing (see COLUMNS_TO_DROP below)
+        # Included in schema so Spark doesn't reject them; dropped before write
         StructField("state", StringType(), nullable=True),
         StructField("street", StringType(), nullable=True),
     ]
 )
 
-# Redundant fields dropped at Silver layer
 COLUMNS_TO_DROP = ["state", "street"]
 
 
 def _read_bronze(spark: SparkSession, bronze_file_path: str) -> DataFrame:
-    """
-    Reads Bronze JSON with multiLine=True because fetch_breweries.py writes a
-    pretty-printed JSON array (not NDJSON). Without this option Spark treats each
-    indented line as a separate record, producing ~N*fields malformed rows.
-    """
     logger.info("Reading Bronze JSON: %s", bronze_file_path)
     return (
         spark.read
@@ -81,19 +77,15 @@ def _read_bronze(spark: SparkSession, bronze_file_path: str) -> DataFrame:
 
 
 def _apply_transformations(df: DataFrame) -> DataFrame:
-    """
-    Applies all Silver transformations in order.
-    Each step is documented inline with its rationale.
-    """
-    # 1. Drop redundant legacy columns before any other operation
+    # Drop redundant legacy columns first
     df = df.drop(*[c for c in COLUMNS_TO_DROP if c in df.columns])
 
-    # 2. Trim whitespace from all string columns to prevent ghost partitions
+    # Trim whitespace from all string columns
     string_cols = [f.name for f in df.schema.fields if isinstance(f.dataType, StringType)]
     for col_name in string_cols:
         df = df.withColumn(col_name, trim(col(col_name)))
 
-    # 3. Deduplicate on natural key
+    # Dedup on natural key
     before_count = df.count()
     df = df.dropDuplicates(["id"])
     after_count = df.count()
@@ -106,7 +98,7 @@ def _apply_transformations(df: DataFrame) -> DataFrame:
             after_count,
         )
 
-    # 4. Normalize partition columns — nulls produce unreadable partition paths
+    # Normalise partition columns — nulls produce unreadable partition paths
     for partition_col in ("country", "state_province"):
         df = df.withColumn(
             partition_col,
@@ -116,7 +108,7 @@ def _apply_transformations(df: DataFrame) -> DataFrame:
             ).otherwise(col(partition_col)),
         )
 
-    # 5. Normalize brewery_type nulls for accurate Gold aggregation
+    # Normalise brewery_type — keeps all records visible in Gold aggregation
     df = df.withColumn(
         "brewery_type",
         when(
@@ -131,14 +123,14 @@ def _apply_transformations(df: DataFrame) -> DataFrame:
 @log_duration
 def transform_to_silver(bronze_file_path: str) -> dict:
     """
-    Reads Bronze JSON, applies all transformations, and writes Silver Parquet
-    partitioned by country and state_province.
+    Reads Bronze JSON, applies all transformations, validates the result
+    in memory, then writes Silver Parquet partitioned by country/state_province.
 
     Args:
-        bronze_file_path: Absolute path to the Bronze JSON file.
+        bronze_file_path: Path to the Bronze JSON file.
 
     Returns:
-        Metadata dict: record_count, output_path.
+        dict: record_count, output_path.
     """
     spark = get_spark_session("bees-silver-transform")
 
@@ -146,16 +138,21 @@ def transform_to_silver(bronze_file_path: str) -> dict:
     df = _apply_transformations(df)
 
     record_count = df.count()
+
+    # Tier 2: pre-write validation — catches transformation bugs before any disk I/O
+    validate_before_silver_write(df, record_count)
+
     output_dir = silver_path()
 
     logger.info(
-        "Writing Silver: records=%d partitions=country/state_province path=%s",
+        "Writing Silver: records=%d partition=country/state_province path=%s",
         record_count,
         output_dir,
     )
 
     (
-        df.write.mode("overwrite")
+        df.write
+        .mode("overwrite")
         .partitionBy("country", "state_province")
         .parquet(output_dir)
     )

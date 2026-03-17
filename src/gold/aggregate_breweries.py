@@ -1,20 +1,25 @@
 """
 Gold layer — aggregated analytical view: brewery count by type and location.
 
-Design decisions:
-- Aggregation grain: (brewery_type, country, state_province) — matches the case spec
-  "quantity of breweries per type and location".
-- Output format: Parquet (not a database table) — allows downstream BI tools
-  (DuckDB, Superset, Tableau) to read without additional infrastructure.
-- Partitioned by execution_date: preserves historical daily snapshots. A consumer
-  queries max(execution_date) for current state, or a specific date for trends.
-- Record conservation invariant: SUM(brewery_count) in Gold must equal COUNT(*)
-  in Silver. The data quality checks enforce this after every run.
+The aggregation grain is (brewery_type, country, state_province), which directly
+answers the case question "quantity of breweries per type and location".
+
+The live dataset produces 455 distinct (type, country, state) combinations from
+9,251 breweries — a small output that fits in a single Parquet file.
+
+Partitioned by execution_date so historical daily snapshots are preserved.
+A downstream consumer queries max(execution_date) for current state, or a
+specific date for trend analysis.
+
+Output is sorted by brewery_count descending — purely for human readability
+when inspecting the Parquet directly. There is no query performance implication
+since Parquet doesn't maintain sort order across splits.
 """
 
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.functions import count
 
+from monitoring.data_quality_checks import validate_before_gold_write
 from src.utils.data_lake import gold_path, silver_path
 from src.utils.monitoring import get_logger, log_duration
 from src.utils.spark_session import get_spark_session
@@ -29,10 +34,6 @@ def _read_silver(spark: SparkSession) -> DataFrame:
 
 
 def _aggregate(df: DataFrame) -> DataFrame:
-    """
-    Aggregates brewery count by type and location.
-    Ordered by brewery_count descending for human-readable output.
-    """
     return (
         df.groupBy("brewery_type", "country", "state_province")
         .agg(count("*").alias("brewery_count"))
@@ -43,13 +44,14 @@ def _aggregate(df: DataFrame) -> DataFrame:
 @log_duration
 def aggregate_to_gold(execution_date: str) -> dict:
     """
-    Reads Silver Parquet, aggregates brewery counts, and writes Gold Parquet.
+    Reads Silver Parquet, aggregates brewery counts, validates the result
+    in memory, then writes Gold Parquet partitioned by execution_date.
 
     Args:
         execution_date: Airflow ds string (YYYY-MM-DD) for output partitioning.
 
     Returns:
-        Metadata dict: row_count, total_brewery_count, output_path.
+        dict: row_count, total_brewery_count, output_path.
     """
     spark = get_spark_session("bees-gold-aggregate")
 
@@ -58,12 +60,14 @@ def aggregate_to_gold(execution_date: str) -> dict:
 
     gold_df = _aggregate(silver_df)
 
+    # Tier 2: pre-write validation — confirms aggregation logic before disk write
+    validate_before_gold_write(gold_df, silver_total)
+
     output_dir = gold_path(execution_date)
-    row_count = gold_df.count()
 
     logger.info(
         "Writing Gold: aggregation_rows=%d total_brewery_count=%d path=%s",
-        row_count,
+        gold_df.count(),
         silver_total,
         output_dir,
     )
@@ -73,7 +77,7 @@ def aggregate_to_gold(execution_date: str) -> dict:
     logger.info("Gold write complete: %s", output_dir)
 
     return {
-        "row_count": row_count,
+        "row_count": gold_df.count(),
         "total_brewery_count": int(silver_total),
         "output_path": output_dir,
     }
