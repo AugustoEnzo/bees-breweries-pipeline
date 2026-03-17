@@ -66,8 +66,18 @@ COLUMNS_TO_DROP = ["state", "street"]
 
 
 def _read_bronze(spark: SparkSession, bronze_file_path: str) -> DataFrame:
+    """
+    Reads Bronze JSON with multiLine=True because fetch_breweries.py writes a
+    pretty-printed JSON array (not NDJSON). Without this option Spark treats each
+    indented line as a separate record, producing ~N*fields malformed rows.
+    """
     logger.info("Reading Bronze JSON: %s", bronze_file_path)
-    return spark.read.schema(BREWERY_SCHEMA).json(bronze_file_path)
+    return (
+        spark.read
+        .schema(BREWERY_SCHEMA)
+        .option("multiLine", True)
+        .json(bronze_file_path)
+    )
 
 
 def _apply_transformations(df: DataFrame) -> DataFrame:

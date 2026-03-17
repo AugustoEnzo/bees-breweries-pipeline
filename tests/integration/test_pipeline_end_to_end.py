@@ -28,18 +28,22 @@ EXPECTED_SILVER_COUNT = 19
 
 
 @pytest.fixture(scope="module")
-def pipeline_data_lake(tmp_path_factory, fixtures_dir: Path, monkeypatch):
+def pipeline_data_lake(tmp_path_factory, fixtures_dir: Path):
     """
     Sets up a complete isolated data lake for the integration test.
     Writes the fixture JSON as Bronze input, then runs Silver and Gold.
-    """
-    base = tmp_path_factory.mktemp("integration_lake")
 
-    # Override DATA_LAKE_BASE_PATH for all src/ modules
+    Uses os.environ directly (not monkeypatch) because monkeypatch is
+    function-scoped and cannot be used in a module-scoped fixture.
+    """
     import importlib
     import os
-    os.environ["DATA_LAKE_BASE_PATH"] = str(base)
 
+    base = tmp_path_factory.mktemp("integration_lake")
+    original_base = os.environ.get("DATA_LAKE_BASE_PATH")
+
+    # Override DATA_LAKE_BASE_PATH and reload path resolver so all src/ calls use base
+    os.environ["DATA_LAKE_BASE_PATH"] = str(base)
     import src.utils.data_lake as dl
     importlib.reload(dl)
 
@@ -47,9 +51,8 @@ def pipeline_data_lake(tmp_path_factory, fixtures_dir: Path, monkeypatch):
     bronze_dir = base / "bronze" / "breweries" / f"execution_date={EXECUTION_DATE}"
     bronze_dir.mkdir(parents=True, exist_ok=True)
     bronze_file = bronze_dir / "breweries_raw.json"
-
-    fixture_path = fixtures_dir / "sample_breweries.json"
-    bronze_file.write_bytes(fixture_path.read_bytes())
+    (fixtures_dir / "sample_breweries.json").read_bytes()
+    bronze_file.write_bytes((fixtures_dir / "sample_breweries.json").read_bytes())
 
     # Run Silver transform
     silver_result = transform_to_silver(bronze_file_path=str(bronze_file))
@@ -64,8 +67,11 @@ def pipeline_data_lake(tmp_path_factory, fixtures_dir: Path, monkeypatch):
         "gold_result": gold_result,
     }
 
-    # Restore original env
-    os.environ.pop("DATA_LAKE_BASE_PATH", None)
+    # Restore original env and reload module
+    if original_base is None:
+        os.environ.pop("DATA_LAKE_BASE_PATH", None)
+    else:
+        os.environ["DATA_LAKE_BASE_PATH"] = original_base
     importlib.reload(dl)
 
 
@@ -158,7 +164,9 @@ class TestGoldLayer:
         df = spark.read.parquet(
             str(base / "gold" / "breweries_by_type_location")
         )
-        assert set(df.columns) == {"brewery_type", "country", "state_province", "brewery_count"}
+        # execution_date appears as a partition column when reading from the root path
+        expected = {"brewery_type", "country", "state_province", "brewery_count", "execution_date"}
+        assert set(df.columns) == expected
 
     def test_gold_partitioned_by_execution_date(self, pipeline_data_lake):
         base = pipeline_data_lake["base"]
