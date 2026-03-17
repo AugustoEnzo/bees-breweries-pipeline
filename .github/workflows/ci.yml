@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint:
+    name: Lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install ruff
+        run: pip install ruff==0.6.9
+
+      - name: Run ruff
+        run: ruff check src/ dags/ tests/ monitoring/
+
+  test:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    needs: lint
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Java 17 (required by PySpark)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache pip
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: ${{ runner.os }}-pip-${{ hashFiles('requirements.txt') }}
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run tests with coverage
+        env:
+          DATA_LAKE_BASE_PATH: /tmp/bees-test-data-lake
+          BREWERY_API_BASE_URL: https://api.openbrewerydb.org/v1
+          PYTHONPATH: .
+        run: |
+          pytest tests/ -v --tb=short \
+            --cov=src --cov=monitoring \
+            --cov-report=term-missing \
+            --cov-report=xml
+
+      - name: Upload coverage report
+        uses: codecov/codecov-action@v4
+        with:
+          file: coverage.xml
+        continue-on-error: true  # Don't fail CI if Codecov is unavailable
+
+  dag-validate:
+    name: Validate DAG (import check)
+    runs-on: ubuntu-latest
+    needs: lint
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate DAG loads without errors
+        env:
+          PYTHONPATH: .
+          DATA_LAKE_BASE_PATH: /tmp/bees-dags
+        run: |
+          python - <<'EOF'
+          import sys
+          sys.path.insert(0, ".")
+          from airflow.models import DagBag
+          bag = DagBag(dag_folder="dags/", include_examples=False)
+          if bag.import_errors:
+              print("DAG import errors:")
+              for dag_id, error in bag.import_errors.items():
+                  print(f"  {dag_id}: {error}")
+              sys.exit(1)
+          assert "breweries_pipeline" in bag.dags, "breweries_pipeline DAG not found"
+          print(f"DAG loaded successfully: {list(bag.dags.keys())}")
+          EOF
+
+  docker-validate:
+    name: Validate Docker Compose
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate docker-compose.yml syntax
+        run: docker compose config -q
