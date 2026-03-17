@@ -8,12 +8,12 @@ output schema, idempotent file write, and zero-records guard.
 
 import json
 from pathlib import Path
-from unittest.mock import MagicMock, call, patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 import requests
 
-from src.bronze.fetch_breweries import _fetch_page, _paginate, fetch_and_persist_breweries
+from src.bronze.fetch_breweries import _paginate, fetch_and_persist_breweries
 
 
 # ---------------------------------------------------------------------------
@@ -143,7 +143,7 @@ class TestFetchAndPersist:
             patch("src.bronze.fetch_breweries.time.sleep"),
         ):
             mock_pag.return_value = iter([records_run1])
-            result1 = fetch_and_persist_breweries(execution_date="2026-03-17")
+            fetch_and_persist_breweries(execution_date="2026-03-17")
 
         with (
             patch("src.bronze.fetch_breweries._paginate") as mock_pag,

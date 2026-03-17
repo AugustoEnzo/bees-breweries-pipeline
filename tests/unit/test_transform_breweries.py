@@ -15,7 +15,6 @@ Test coverage:
 - Partition columns have zero nulls in output
 """
 
-import json
 from pathlib import Path
 
 import pytest
@@ -23,7 +22,6 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import DoubleType, StringType
 
 from src.silver.transform_breweries import (
-    COLUMNS_TO_DROP,
     _apply_transformations,
     _read_bronze,
 )
